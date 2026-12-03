@@ -160,53 +160,18 @@ class PlannerUtils(SensorModel):
     class LoadSensorParams:
         """Load sensor parameters and create sensor model."""
 
-        def __init__(self):
-            ns_ = PlannerUtils._get_param("/robot_namespace", "")
-            sensor_type = PlannerUtils._get_param("/sensor_modality", 0)
-            fov = PlannerUtils._get_param("/fov", [69.4, 45])           # degrees
-            ar = PlannerUtils._get_param("/aspect_ratio", 1.33)         # width / height
-            sensor_range = PlannerUtils._get_param("/inspection_distance", 2.0)
-
-            if sensor_type == 0:  # camera
-                rot_params = PlannerUtils._get_param("/rotation", [0.0, 0.0, 0.0])
-                rot_euler = np.array([rot_params[0], rot_params[1], rot_params[2]])
-
-                self.rot_sensor_to_body = R.from_euler("XYZ", rot_euler, degrees=True)
-
-                # Define unit vectors in the sensor frame (sensor-forward = +X)
-                up = np.array([0.0, 0.0, 1.0])
-                forward = np.array([1.0, 0.0, 0.0])
-                right = np.array([0.0, 1.0, 0.0])
-
-                # Frustum endpoints (sensor frame) and body frame
-                self.frustum_endpoints_sensor = []
-                self.frustum_endpoints_body = []
-
-                center = np.array([0.0, 0.0, 0.0])
-
-                # Horizontal FOV is fov[0] degrees => compute width at far plane
-                wfar = 2.0 * np.tan(np.deg2rad(fov[0]) / 2.0) * sensor_range
-                # Height from aspect ratio width/height
-                hfar = wfar / ar
-
-                # Far plane center (in sensor frame, forward axis)
-                farCenter = center + forward * sensor_range
-
-                # Compute corners on far plane (sensor coordinates)
-                epTL = farCenter + right * (wfar / 2.0) + up * (hfar / 2.0)
-                epTR = farCenter - right * (wfar / 2.0) + up * (hfar / 2.0)
-                epBR = farCenter - right * (wfar / 2.0) - up * (hfar / 2.0)
-                epBL = farCenter + right * (wfar / 2.0) - up * (hfar / 2.0)
-
-                self.frustum_endpoints_sensor = np.array([epTL, epTR, epBR, epBL])
-
-                # Transform sensor-frame corners into body frame
-                R_s2b = self.rot_sensor_to_body.as_matrix()
-                for vertex in self.frustum_endpoints_sensor:
-                    self.frustum_endpoints_body.append(R_s2b @ vertex)
-
-                # Ensure stored as numpy arrays
-                self.frustum_endpoints_body = [np.asarray(v) for v in self.frustum_endpoints_body]
+        def __init__(self, fov=None, inspection_distance=None):
+            fov = fov if fov is not None else PlannerUtils._get_param("fov", [69.4, 45.0])
+            distance = (inspection_distance if inspection_distance is not None
+                        else PlannerUtils._get_param("inspection_distance", 2.0))
+            half_width, half_height = distance * PlannerUtils.fov_slopes(fov)
+            # Poses supplied to this model already carry the sensor yaw.
+            self.frustum_endpoints_body = np.array([
+                [distance, half_width, half_height],
+                [distance, -half_width, half_height],
+                [distance, -half_width, -half_height],
+                [distance, half_width, -half_height],
+            ])
 
         def getFrustumEndpoints_W2B(self, world_state):
             """Transform frustum endpoints from world to body frame."""
@@ -341,14 +306,25 @@ class PlannerUtils(SensorModel):
         return pts
 
     @staticmethod
-    def crop_points_within_fov(points, odom_pose, fov=60, increment_iter=1, increment_fov=False):
+    def fov_slopes(fov):
+        """Half-plane slopes for full horizontal/vertical camera angles in degrees."""
+        angles = np.asarray(fov, dtype=float)
+        if angles.ndim == 0:
+            angles = np.repeat(angles, 2)
+        if angles.shape != (2,) or not np.isfinite(angles).all() or np.any((angles <= 0) | (angles >= 180)):
+            raise ValueError("fov must contain two finite full angles in (0, 180) degrees")
+        return np.tan(np.deg2rad(angles) / 2.0)
+
+    @staticmethod
+    def crop_points_within_fov(points, odom_pose, fov=60, increment_iter=1, increment_fov=False,
+                               *, make_message=True, frame_id=None, stamp=None):
         """
-        Crop points within field of view cone.
+        Crop points within a yaw-levelled rectangular camera field of view.
         
         Args:
             points: Nx3 numpy array of points
             odom_pose: [x, y, z, qx, qy, qz, qw] pose array
-            fov: Field of view in degrees (default 60, should use configured value)
+            fov: Full horizontal/vertical angles in degrees; a scalar uses equal angles.
             increment_iter: Iteration counter for incremental FOV
             increment_fov: Whether to use incremental FOV mode
             
@@ -384,28 +360,21 @@ class PlannerUtils(SensorModel):
         p_rel = points - t
         p_yaw = R_wb_yaw.inv().apply(p_rel)
 
-        # FOV about +X axis (leveled, roll/pitch removed)
-        # Angle between vector and +X equals acos( dot( v̂, x̂ ) ) -> compare dot to cos(th)
-        norms = np.linalg.norm(p_yaw, axis=1)
-        valid = norms > Constants.NORMALIZATION_EPSILON
-        vhat = np.zeros_like(p_yaw)
-        vhat[valid] = p_yaw[valid] / norms[valid, None]
-
-        # Clip for safety if you later use arccos
-        if increment_fov:
-            cos_thresh = np.cos(np.deg2rad(fov * increment_iter))
-        else:
-            cos_thresh = np.cos(np.deg2rad(fov))
-        
-        dots = np.clip(vhat[:, 0], -1.0, 1.0)
-
-        fov_mask = dots >= cos_thresh
+        angles = np.asarray(fov) * (increment_iter if increment_fov else 1)
+        horizontal, vertical = PlannerUtils.fov_slopes(angles)
+        x, y, z = p_yaw.T
+        eps = Constants.NORMALIZATION_EPSILON
+        fov_mask = ((x > eps) & (np.abs(y) <= x * horizontal + eps)
+                    & (np.abs(z) <= x * vertical + eps))
         cropped_points = points[fov_mask]
+
+        if not make_message:
+            return cropped_points, None
 
         # Create PointCloud2 message
         pcl = PointCloud2()
-        pcl.header.frame_id = PlannerUtils._get_param("/world_frame", "world")
-        pcl.header.stamp = PlannerUtils._now_msg()
+        pcl.header.frame_id = frame_id if frame_id is not None else PlannerUtils._get_param("/world_frame", "world")
+        pcl.header.stamp = stamp if stamp is not None else PlannerUtils._now_msg()
 
         fields = [
             PointField(name='x', offset=0, datatype=PointField.FLOAT32, count=1),

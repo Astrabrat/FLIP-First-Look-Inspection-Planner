@@ -23,6 +23,7 @@
     - 0.0
     - 0.0
     rate_controller: 1.0
+    max_input_age: 1.0  # seconds in ROS time, for both point clouds and odometry
     cmd_pos_upd: 25.0
     cmd_yaw_upd: 3.14
     confidence_horizon: 5

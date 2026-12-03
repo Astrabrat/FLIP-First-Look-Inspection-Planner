@@ -121,7 +121,7 @@ class PlannerCore:
 
         logger.info("Successfully loaded parameters")
 
-    def nearest_surface(self, raw_points, odom_pose, odom_curr_yaw):
+    def nearest_surface(self, raw_points, odom_pose, odom_curr_yaw, *, points=None):
         """
         Find distance to nearest surface point.
         
@@ -136,10 +136,12 @@ class PlannerCore:
         else:
             currYaw = odom_curr_yaw
 
-        points = PlannerUtils.pc2_to_xyz(raw_points)
+        if points is None:
+            points = PlannerUtils.pc2_to_xyz(raw_points)
 
         cpoints, croppedPointsMsg = PlannerUtils.crop_points_within_fov(
-            points, predPose, fov=self.fov[0]  # Pass configured FOV
+            points, predPose, fov=self.fov,
+            frame_id=self.world_frame, stamp=self._now_msg(),
         )
 
         # Validate we have at least 1 point before KDTree
@@ -181,8 +183,8 @@ class PlannerCore:
             logger.error("generateViewPose called with no points")
             raise ValueError("No points available for view pose generation")
         
-        cpoints, croppedPointsMsg = PlannerUtils.crop_points_within_fov(
-            points, pose, fov=self.fov[0]  # Pass configured FOV
+        cpoints, _ = PlannerUtils.crop_points_within_fov(
+            points, pose, fov=self.fov, make_message=False,
         )
 
         # Handle empty point cloud

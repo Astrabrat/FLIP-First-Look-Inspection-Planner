@@ -8,6 +8,7 @@ from inspection_planner.header import *  # TODO: Replace with explicit imports
 
 from inspection_planner.planner_core import PlannerCore
 from inspection_planner.utils import PlannerUtils
+from copy import deepcopy
 import threading
 
 logger.add("inspection_node_loguru.log")
@@ -42,10 +43,19 @@ class InspectionPlannerNode(Node):
         
         PlannerUtils.set_node(self)
 
-        self.sensor = PlannerUtils.LoadSensorParams()
-
         self.declare_mission_params()
         self.initializeMissionParameters()
+        validation = self._on_param_change([
+            self.get_parameter(name) for name in
+            ('rate_controller', 'inspection_distance', 'fov', 'max_input_age')
+        ])
+        if not validation.successful:
+            raise ValueError(validation.reason)
+        self.sensor = PlannerUtils.LoadSensorParams(self.params['fov'], self.desired_viewing_distance)
+
+        # Subscriptions may receive a cloud during the startup wait.
+        self._cached_lidar_points = None
+        self._last_pcl_stamp = None
         self.initializeROSTopics()
 
         # Instantiate core planner (with param/time access via node)
@@ -60,10 +70,6 @@ class InspectionPlannerNode(Node):
         self._last_command_pos = None
         self._last_command_yaw = None
         
-        # Point cloud cache
-        self._cached_lidar_points = None
-        self._last_pcl_stamp = None
-
         # Main loop timer
         # Dedicated callback group so the timer cannot overlap with itself
         
@@ -99,24 +105,46 @@ class InspectionPlannerNode(Node):
         logger.info(f"Tick rate set to {rate:.2f} Hz (period {period:.3f} s)")
 
     def _on_param_change(self, params):
-        """Allow runtime change of rate_controller."""
+        """Validate only; apply changes after ROS commits the parameter transaction."""
         for p in params:
-            if p.name in ("rate_controller", "/rate_controller"):
-                # accept anything numeric; clamp later
-                try:
-                    _ = float(p.value)
-                except Exception:
-                    return SetParametersResult(successful=False, reason="rate_controller must be numeric")
+            try:
+                if p.name in ('rate_controller', 'inspection_distance', 'max_input_age'):
+                    if not np.isfinite(p.value) or p.value <= 0:
+                        raise ValueError(f'{p.name} must be finite and positive')
+                elif p.name == 'fov':
+                    PlannerUtils.fov_slopes(p.value)
+                elif p.name != 'use_sim_time':
+                    raise ValueError(f'{p.name} requires restarting the planner')
+            except (TypeError, ValueError) as exc:
+                return SetParametersResult(successful=False, reason=str(exc))
+        return SetParametersResult(successful=True)
 
-        # Apply changes after validation
-        result = SetParametersResult(successful=True)
+    def set_parameters(self, parameter_list):
+        results = super().set_parameters(parameter_list)
+        if hasattr(self, 'planner'):
+            self._refresh_dynamic_parameters()
+        return results
 
-        # Rebuild timer if rate_controller changed
-        for p in params:
-            if p.name == "rate_controller":
-                self._make_or_update_timer()
-
+    def set_parameters_atomically(self, parameter_list):
+        result = super().set_parameters_atomically(parameter_list)
+        if result.successful and hasattr(self, 'planner'):
+            self._refresh_dynamic_parameters()
         return result
+
+    def _refresh_dynamic_parameters(self):
+        """Synchronize supported live settings using committed values (ROS Humble)."""
+        rate = float(self.get_parameter('rate_controller').value)
+        if rate != self.rate_controller:
+            self._make_or_update_timer()
+        distance = float(self.get_parameter('inspection_distance').value)
+        fov = list(self.get_parameter('fov').value)
+        if distance != self.params['inspection_distance'] or fov != self.params['fov']:
+            self.params.update(inspection_distance=distance, fov=fov)
+            self.desired_viewing_distance = distance
+            self.planner.desired_viewing_distance = distance
+            self.planner.fov = fov
+            self.sensor = PlannerUtils.LoadSensorParams(fov, distance)
+            self._have_pred = False
     
     def get_param(self, name: str, default):
         """Get parameter value with fallback to default."""
@@ -151,6 +179,7 @@ class InspectionPlannerNode(Node):
         self.declare_parameter('run_mode', 0)
         self.declare_parameter('inspection_height', 1.0)
         self.declare_parameter('rate_controller', 1.0)
+        self.declare_parameter('max_input_age', 1.0)
 
         # Lists
         self.declare_parameter('photogrammetric_params', [0.8, 0.8])
@@ -242,6 +271,7 @@ class InspectionPlannerNode(Node):
         self._have_odom = False
         self._have_pcl = False
         self.odom_pose = None
+        self.odom_header = None
         self.curr_yaw = 0.0
         self.raw_pts = None
         self.res_start = True
@@ -359,6 +389,7 @@ class InspectionPlannerNode(Node):
         [r, p, yaw] = PlannerUtils.quat2eul(qx, qy, qz, qw)
 
         with self._state_lock:
+            self.odom_header = data.header
             self.curr_yaw = yaw
             if self.platform_modality == 1:
                 self.odom_pose = np.array([px, py, self.pz, qx, qy, qz, qw])
@@ -472,36 +503,17 @@ class InspectionPlannerNode(Node):
             logger.error(f"updateYaw failed: {e}")
             return path, None, None
 
-    def publishInspectionPerformance(self):
+    def publishInspectionPerformance(self, distance=float('nan'), status='planning'):
         """Publish inspection performance metrics."""
-        with self._state_lock:
-            if self.raw_pts is None or self.odom_pose is None:
-                return
-
-            odom_pose_copy = self.odom_pose.copy()
-            raw_pts_copy = self.raw_pts
-            curr_yaw_copy = self.curr_yaw
-
         insp_perf = InspectionPerformance()
         insp_perf.header.stamp = self.get_clock().now().to_msg()
-
-        insp_perf.view_planning_time.data = float(self.vp_time)
-        
-        try:
-            nmla_info, croppedPointsMsg = self.planner.nearest_surface(
-                raw_pts_copy, odom_pose_copy, curr_yaw_copy
-            )
-            insp_perf.maintained_distance.data = float(nmla_info)
-
-            # Keep distance live-updated
-            self.desired_viewing_distance = float(self.get_parameter('inspection_distance').value)
-            
-            insp_perf.desired_distance.data = float(self.desired_viewing_distance)
-
-            self.pub_insp_performance.publish(insp_perf)
-            self.pub_cropped_points.publish(croppedPointsMsg)
-        except Exception as e:
-            logger.warning(f"publishInspectionPerformance failed: {e}")
+        insp_perf.header.frame_id = self.world_frame
+        insp_perf.view_planning_time.data = float(self.vp_time if status == 'planning' else 0.0)
+        insp_perf.maintained_distance.data = float(distance)
+        insp_perf.desired_distance.data = float(self.params['inspection_distance'])
+        insp_perf.current_mission_status.data = status
+        self.current_mission_status = status
+        self.pub_insp_performance.publish(insp_perf)
 
     def publish_path(self):
         """Publish tracked path."""
@@ -511,6 +523,7 @@ class InspectionPlannerNode(Node):
 
     def modifyReferenceYaw(self, refPose, yaw_offset):
         """Modify reference pose yaw by offset."""
+        refPose = deepcopy(refPose)
         [_, _, current_yaw] = PlannerUtils.quat2eul(
             refPose.pose.orientation.x,
             refPose.pose.orientation.y,
@@ -545,7 +558,7 @@ class InspectionPlannerNode(Node):
                 pose.pose.orientation.w
             ])
             markerMsg = self.sensor.get_frustum(state, self.sensor_rot, self.sensor_trans, counter)
-            markerMsg.header.frame_id = "world"
+            markerMsg.header.frame_id = self.world_frame
             markerMsg.header.stamp = self.get_clock().now().to_msg()
 
             frustumMsg.markers.append(markerMsg)
@@ -556,23 +569,55 @@ class InspectionPlannerNode(Node):
     # -----------------
     # Timer tick
     # -----------------
+    def _input_problem(self):
+        """Inputs must be present, in the planning frame, and fresh in ROS time."""
+        if self.raw_pts is None or self.odom_header is None:
+            return 'waiting_for_inputs'
+        now = self.get_clock().now().nanoseconds
+        if now == 0:
+            return 'waiting_for_clock'
+        limit = float(self.get_parameter('max_input_age').value)
+        for label, header in (('pointcloud', self.raw_pts.header), ('odometry', self.odom_header)):
+            if header.frame_id != self.world_frame:
+                return f'{label}_frame_mismatch'
+            stamp = header.stamp.sec * 10**9 + header.stamp.nanosec
+            age = (now - stamp) / 1e9
+            if age > limit or age < -limit:
+                return f'stale_{label}'
+        return None
+
     def _tick(self):
         """Main timer callback - process sensor data and generate commands."""
         # Copy shared state atomically
         with self._state_lock:
-            if self.raw_pts is None or self.odom_pose is None:
-                return
-            raw_pts_copy = self.raw_pts
-            odom_pose_copy = self.odom_pose.copy()
-            curr_yaw_copy = self.curr_yaw
-            res_start_copy = self.res_start
+            problem = self._input_problem()
+            if problem is None:
+                raw_pts_copy = self.raw_pts
+                odom_pose_copy = self.odom_pose.copy()
+                curr_yaw_copy = self.curr_yaw
+                res_start_copy = self.res_start
+                if self._cached_lidar_points is None:
+                    self._cached_lidar_points = PlannerUtils.pc2_to_xyz(self.raw_pts)
+                points = self._cached_lidar_points
+
+        if problem:
+            self._have_pred = False
+            self.publishInspectionPerformance(status=problem)
+            return
+        if len(points) == 0:
+            self._have_pred = False
+            self.publishInspectionPerformance(status='empty_pointcloud')
+            return
 
         # Keep publishing cropped points for visibility
         try:
-            _, croppedPointsMsg = self.planner.nearest_surface(raw_pts_copy, odom_pose_copy, curr_yaw_copy)
+            distance, croppedPointsMsg = self.planner.nearest_surface(
+                raw_pts_copy, odom_pose_copy, curr_yaw_copy, points=points)
             self.pub_cropped_points.publish(croppedPointsMsg)
         except Exception as e:
             logger.warning(f"nearest_surface failed: {e}")
+            self.publishInspectionPerformance(status='invalid_pointcloud')
+            return
 
         if not res_start_copy:
             return
@@ -607,7 +652,7 @@ class InspectionPlannerNode(Node):
                 return
 
         # Publish performance + tracked path
-        self.publishInspectionPerformance()
+        self.publishInspectionPerformance(distance)
 
         try:
             # Bound path history
@@ -686,7 +731,7 @@ def main(args=None):
         pass
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        rclpy.try_shutdown()
 
 
 if __name__ == '__main__':
